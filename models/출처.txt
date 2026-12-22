@@ -1,0 +1,4 @@
+PaddlePaddle / PaddleOCR · Apache License 2.0
+https://github.com/PaddlePaddle/PaddleOCR
+https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/korean_PP-OCRv5_mobile_rec_infer.tar
+https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv5_mobile_det_infer.tar

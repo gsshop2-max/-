@@ -1,25 +1,18 @@
 import os
 import sys
 import re
-import json
-import base64
 import ctypes
-import shutil
-import tempfile
 import threading
-import subprocess
-import unicodedata
+from pathlib import Path
+import tempfile
 from collections import Counter
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 try:
-    import pymupdf as fitz  # PyMuPDF
+    import fitz  # PyMuPDF
 except ImportError:
-    try:
-        import fitz  # Legacy PyMuPDF
-    except ImportError:
-        fitz = None
+    fitz = None
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -131,356 +124,6 @@ class WinNativeFileDrop:
 
 
 # ==============================================================================
-# 글자 깨짐(ToUnicode CMap 오류)·스캔 이미지 자동 감지 및 Windows 내장 한국어 OCR
-# ==============================================================================
-
-CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-COMMON_SAFE_SYMBOLS = set(
-    "•·⋅▪▫■□●○◆◇▶▷◀◁★☆※→←↑↓↔⇒⇐⇔±×÷≤≥≠≈∞∑√∏∫∂∆∇∈∉⊂⊃∪∩"
-    "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅰⅱⅲⅳⅴⅵⅶⅷⅸⅹ"
-)
-
-_WIN_OCR_PS_SCRIPT = r'''
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = "Stop"
-
-try {
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-
-    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0]
-
-    function Await-WinRT($WinRtTask, $ResultType) {
-        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-        $netTask = $asTask.Invoke($null, @($WinRtTask))
-        $netTask.Wait(-1) | Out-Null
-        return $netTask.Result
-    }
-
-    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
-    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
-
-    $engine = $null
-    try {
-        $koLang = New-Object Windows.Globalization.Language("ko")
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($koLang)
-    } catch {}
-    if (-not $engine) {
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-    }
-    if (-not $engine) {
-        Write-Output "ERR:NO_ENGINE"
-        exit 1
-    }
-
-    $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
-    if ($maxDim -le 0) { $maxDim = 2600 }
-    Write-Output ("READY:" + $maxDim)
-    [Console]::Out.Flush()
-
-    while ($true) {
-        $b64 = [Console]::In.ReadLine()
-        if ($null -eq $b64 -or $b64 -eq "EXIT") { break }
-        if ([string]::IsNullOrWhiteSpace($b64)) { continue }
-
-        $fs = $null
-        $stream = $null
-        $bitmap = $null
-        try {
-            $imgPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64.Trim()))
-            $fs = [System.IO.File]::OpenRead($imgPath)
-            $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
-            $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-            $bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-            $ocrResult = Await-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-
-            $linesOut = @()
-            foreach ($line in $ocrResult.Lines) {
-                $minX = 1e9; $minY = 1e9; $maxX = 0.0; $maxY = 0.0
-                foreach ($w in $line.Words) {
-                    $r = $w.BoundingRect
-                    if ($r.X -lt $minX) { $minX = $r.X }
-                    if ($r.Y -lt $minY) { $minY = $r.Y }
-                    if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-                    if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
-                }
-                if ($minX -lt 1e8) {
-                    $linesOut += @{
-                        t = $line.Text
-                        x0 = [math]::Round($minX, 1)
-                        y0 = [math]::Round($minY, 1)
-                        x1 = [math]::Round($maxX, 1)
-                        y1 = [math]::Round($maxY, 1)
-                    }
-                }
-            }
-            $json = (@{ ok = $true; lines = $linesOut } | ConvertTo-Json -Depth 4 -Compress)
-        } catch {
-            $json = (@{ ok = $false; err = $_.Exception.Message } | ConvertTo-Json -Compress)
-        } finally {
-            if ($bitmap) { try { $bitmap.Dispose() } catch {} }
-            if ($stream) { try { $stream.Dispose() } catch {} }
-            if ($fs) { try { $fs.Dispose() } catch {} }
-        }
-
-        $outB64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
-        Write-Output $outB64
-        [Console]::Out.Flush()
-    }
-} catch {
-    Write-Output ("ERR:" + $_.Exception.Message)
-    exit 1
-}
-'''
-
-
-def sanitize_extracted_text(text: str) -> str:
-    """제어문자(\x00 등) 제거 및 NFD 분리 한글을 NFC 완성형으로 정규화."""
-    if not text:
-        return ""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = CTRL_CHARS_RE.sub("", text)
-    if any(0x1100 <= ord(c) <= 0x11FF for c in text):
-        text = unicodedata.normalize("NFC", text)
-    return text
-
-
-def _is_standard_ksx1001_hangul(ch: str) -> bool:
-    try:
-        ch.encode("euc-kr")
-        return True
-    except UnicodeEncodeError:
-        return False
-
-
-def analyze_page_text_quality(text: str):
-    """
-    PDF 텍스트 추출 결과가 폰트 매핑(ToUnicode CMap) 오류로 깨졌는지 판별.
-    반환값: (is_garbled: bool, reason: str)
-    """
-    if not text:
-        return False, ""
-    non_ws = [c for c in text if not c.isspace()]
-    total = len(non_ws)
-    if total < 15:
-        return False, ""
-
-    exotic = 0
-    hangul_total = 0
-    hangul_rare = 0
-
-    for c in non_ws:
-        cp = ord(c)
-        if 0xAC00 <= cp <= 0xD7A3:
-            hangul_total += 1
-            if not _is_standard_ksx1001_hangul(c):
-                hangul_rare += 1
-        elif (
-            cp < 0x20
-            or cp == 0xFFFD
-            or (0x0250 <= cp <= 0x02AF)
-            or (0x0500 <= cp <= 0x10FF)
-            or (0x1200 <= cp <= 0x1FFF)
-            or (0x2E80 <= cp <= 0x2FDF)
-            or (0x3190 <= cp <= 0x31EF)
-            or (0x3400 <= cp <= 0x4DBF)
-            or (0xA000 <= cp <= 0xABFF)
-            or (0xE000 <= cp <= 0xF8FF)
-        ):
-            exotic += 1
-        elif (0x2300 <= cp <= 0x2BFF) and c not in COMMON_SAFE_SYMBOLS:
-            exotic += 1
-
-    exotic_ratio = exotic / total
-    if exotic_ratio >= 0.08:
-        return True, "폰트 매핑 깨짐"
-    if hangul_total >= 15 and (hangul_rare / hangul_total) >= 0.12:
-        return True, "한글 폰트 깨짐"
-    if hangul_total >= 8 and (hangul_rare / hangul_total) >= 0.25:
-        return True, "한글 폰트 깨짐"
-    return False, ""
-
-
-def page_needs_ocr(page, raw_text: str):
-    """페이지가 폰트 깨짐 또는 스캔 이미지여서 OCR이 필요한지 판별."""
-    is_garbled, reason = analyze_page_text_quality(raw_text)
-    if is_garbled:
-        return True, reason
-
-    non_ws_len = sum(1 for c in raw_text if not c.isspace())
-    if non_ws_len < 20:
-        try:
-            has_visual = bool(page.get_images(full=False)) or len(page.get_drawings()) >= 25
-        except Exception:
-            has_visual = False
-        if has_visual:
-            return True, "스캔 이미지"
-    return False, ""
-
-
-def _clean_ocr_line_text(text: str) -> str:
-    """Windows OCR 특유의 괄호 안 공백 등 경미한 띄어쓰기 잡음 보정."""
-    s = sanitize_extracted_text(text).strip()
-    if not s:
-        return ""
-    s = re.sub(r"([\[\(【「『〈《])\s+", r"\1", s)
-    s = re.sub(r"\s+([\]\)】」』〉》])", r"\1", s)
-    s = re.sub(r"[ \t]{2,}", " ", s)
-    return s
-
-
-class WinOcrWorker:
-    """Windows 10/11 내장 한국어 OCR(Windows.Media.Ocr) 상주 워커 (외부 모델 설치 불필요)."""
-
-    def __init__(self):
-        self._proc = None
-        self._tmp_dir = None
-        self._max_dim = 4500
-        self.available = False
-        self.error_msg = ""
-
-    def start(self) -> bool:
-        if self._proc is not None:
-            return self.available
-        if sys.platform != "win32":
-            self.error_msg = "Windows 환경에서만 기본 OCR을 지원합니다."
-            return False
-
-        self._tmp_dir = tempfile.mkdtemp(prefix="pdf_winocr_")
-        ps_path = os.path.join(self._tmp_dir, "win_ocr_worker.ps1")
-        with open(ps_path, "w", encoding="utf-8-sig") as f:
-            f.write(_WIN_OCR_PS_SCRIPT)
-
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            self._proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
-            ready_line = self._proc.stdout.readline().strip()
-            if ready_line.startswith("READY:"):
-                try:
-                    self._max_dim = min(4500, int(ready_line.split(":", 1)[1]))
-                except ValueError:
-                    self._max_dim = 4500
-                self.available = True
-                return True
-            self.error_msg = ready_line or "Windows 한국어 OCR 엔진을 초기화하지 못했습니다."
-            self.close()
-            return False
-        except Exception as e:
-            self.error_msg = str(e)
-            self.close()
-            return False
-
-    def recognize_pdf_page(self, page, dpi: int = 300):
-        """
-        PDF 페이지를 고해상도 이미지로 렌더링 후 Windows OCR로 텍스트와 PDF 좌표를 추출.
-        반환값: list[(y0, y1, x0, txt)] (PDF 포인트 좌표계)
-        """
-        if not self.available and not self.start():
-            return None
-
-        rect = page.rect
-        w_pt = float(rect.width) or 595.0
-        h_pt = float(rect.height) or 842.0
-        scale = dpi / 72.0
-        if max(w_pt * scale, h_pt * scale) > self._max_dim:
-            scale = self._max_dim / max(w_pt, h_pt)
-
-        img_path = os.path.join(self._tmp_dir, "page.png")
-        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-        pix.save(img_path)
-
-        try:
-            b64_in = base64.b64encode(img_path.encode("utf-8")).decode("ascii")
-            self._proc.stdin.write(b64_in + "\n")
-            self._proc.stdin.flush()
-            b64_out = self._proc.stdout.readline().strip()
-            if not b64_out:
-                return None
-            payload = json.loads(base64.b64decode(b64_out).decode("utf-8", errors="replace"))
-            if not payload.get("ok"):
-                return None
-        except Exception:
-            return None
-
-        raw_items = []
-        for ln in payload.get("lines", []):
-            txt = _clean_ocr_line_text(ln.get("t", ""))
-            if not txt:
-                continue
-            x0 = float(ln.get("x0", 0.0)) / scale
-            y0 = float(ln.get("y0", 0.0)) / scale
-            x1 = float(ln.get("x1", 0.0)) / scale
-            y1 = float(ln.get("y1", 0.0)) / scale
-            raw_items.append((y0, y1, x0, x1, txt))
-
-        if not raw_items:
-            return []
-
-        # 같은 가로줄에 분할 인식된 OCR 조각들을 y 중심 기준으로 한 줄로 병합
-        raw_items.sort(key=lambda it: ((it[0] + it[1]) * 0.5, it[2]))
-        row_clusters = []
-        for it in raw_items:
-            yc = (it[0] + it[1]) * 0.5
-            h = max(it[1] - it[0], 6.0)
-            if not row_clusters:
-                row_clusters.append([it])
-                continue
-            last = row_clusters[-1]
-            avg_yc = sum((x[0] + x[1]) * 0.5 for x in last) / len(last)
-            avg_h = sum(max(x[1] - x[0], 6.0) for x in last) / len(last)
-            if abs(yc - avg_yc) <= max(4.0, min(h, avg_h) * 0.55):
-                last.append(it)
-            else:
-                row_clusters.append([it])
-
-        merged_lines = []
-        for cluster in row_clusters:
-            cluster.sort(key=lambda x: x[2])
-            y0 = min(x[0] for x in cluster)
-            y1 = max(x[1] for x in cluster)
-            x0 = cluster[0][2]
-            txt = " ".join(x[4] for x in cluster).strip()
-            if txt:
-                merged_lines.append((y0, y1, x0, txt))
-
-        merged_lines.sort(key=lambda item: (round(item[0] / 3.0), item[2]))
-        return merged_lines
-
-    def close(self):
-        if self._proc is not None:
-            try:
-                if self._proc.stdin:
-                    self._proc.stdin.write("EXIT\n")
-                    self._proc.stdin.flush()
-            except Exception:
-                pass
-            try:
-                self._proc.wait(timeout=2)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            self._proc = None
-        if self._tmp_dir and os.path.isdir(self._tmp_dir):
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
-            self._tmp_dir = None
-
-
-# ==============================================================================
 # 한국어 텍스트 보정 및 반복 머리말/꼬리말 자동 제거 엔진 (v3)
 # ==============================================================================
 
@@ -527,36 +170,27 @@ def resource_path(relative_path: str) -> str:
 def normalize_sig(text: str) -> str:
     """숫자, 괄호 변형, 글머리 기호, 공백을 제거해 OCR 오차에도 동일한 시그니처 생성."""
     return re.sub(
-        r"[\d•·⋅▪▫■□●○◆◇\-–—|~_/\\\[\]【】「」『』()（）.,:;!?'\"“”‘’\s]+",
+        r"[\d•·⋅▪▫■□●○◆◇\-–—|~_/\\\[\]【】「」『』()（）.,:;!?'\"""''\s]+",
         "",
         text,
     )
 
 
-def is_new_block_line(line: str, prev_buffer: str = "") -> bool:
+def is_new_block_line(line: str) -> bool:
     s = line.strip()
     if not s:
         return True
     if normalize_sig(s) in PROTECTED_HEADINGS and len(s) <= 28:
         return True
-    # 강한 새 블록 시작 (괄호 제목, 번호, 불릿, 장/절/표 등)
+    # '가. 성격'처럼 뒤에 공백과 내용이 이어지는 항목만 새 블록으로 인식 ('남.', '함.' 조각 오인 방지)
+    # 4자리 연도 제목(예: '2025. 수시모집 학생별 지원 분석')도 새 사례 블록으로 분리
     if re.match(
         r"^(\[.*?\]|【.*?】|\d{1,4}[\.\)]\s+|\(\d{1,2}\)\s+|\([가-힣]\)\s+|"
-        r"[①-⑮•·⋅▪▫■□▶▷\-–—\*]\s+|"
+        r"[가나다라마바사아자차카타파하]\.\s+|[①-⑮•·⋅▪▫■□▶▷\-–—\*]\s+|"
         r"제\s*\d+\s*[장절조]|<\s*표\s*\d+)",
         s,
     ):
         return True
-    # '가. 성격', '나. 목표', '다. 내용' 등 가나다 항목은 앞 문장이 끝났거나 짧은 제목 뒤일 때만 새 블록으로 인식
-    # ('발견된\n다. 번역이라는...', '강화된\n다. 이를 적절히...' 같은 한 글자 종결어미 줄바꿈 오인 방지)
-    if re.match(r"^[가나다라마바사아자차카타파하]\.\s+\S", s):
-        pb = (prev_buffer or "").strip()
-        if (
-            not pb
-            or re.search(r"[\.!\?。:：\"'”’\)\]]$", pb)
-            or (len(pb) <= 30 and not re.search(r"(된|한|인|이|니|였|었|았|하|되|으|는|을|를|의|에|와|과)$", pb))
-        ):
-            return True
     # 교과명·활동명 콜론 시작 (예: "독서:", "문학:", "물리학Ⅰ:", "수학Ⅱ:")
     if re.match(r"^[가-힣A-Za-z0-9·\sⅠⅡⅢ]{2,14}:\s*\S", s):
         return True
@@ -718,71 +352,30 @@ def _strip_running_footer_from_line(
     return s, None
 
 
-def extract_pdf_pages_with_margin_filter(
-    doc,
-    remove_headers_footers: bool = True,
-    max_pages=None,
-    auto_ocr: bool = True,
-    on_ocr_progress=None,
-    ocr_worker=None,
-):
+def extract_pdf_pages_with_margin_filter(doc, remove_headers_footers: bool = True, max_pages=None):
     """
     PyMuPDF 좌표 정보(dict)를 활용해 상단/하단 여백 대역에 반복 출현하는
     머리말/꼬리말을 본문 추출 단계에서 원천 차단한다.
-    폰트 매핑(ToUnicode CMap) 깨짐이나 스캔 이미지 페이지는 자동으로 Windows 한국어 OCR을 수행한다.
     """
     total = len(doc) if max_pages is None else min(len(doc), max_pages)
     page_line_records = []
-    ocr_targets = []  # (record_idx, page_idx, reason)
 
     for idx in range(total):
         page = doc[idx]
         H = float(page.rect.height) or 1.0
         pdict = page.get_text("dict")
         lines_out = []
-        raw_for_check = []
         for blk in pdict.get("blocks", []):
             if blk.get("type", 0) != 0:
                 continue
             for ln in blk.get("lines", []):
-                raw_span_txt = "".join(sp.get("text", "") for sp in ln.get("spans", []))
-                if raw_span_txt.strip():
-                    raw_for_check.append(raw_span_txt)
-                txt = sanitize_extracted_text(raw_span_txt).strip()
+                txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
                 if not txt:
                     continue
                 x0, y0, x1, y1 = ln.get("bbox", (0, 0, 0, 0))
                 lines_out.append((y0, y1, x0, txt))
         lines_out.sort(key=lambda item: (round(item[0] / 3.0), item[2]))
-        page_line_records.append([idx + 1, H, lines_out])
-
-        if auto_ocr:
-            joined = "\n".join(raw_for_check)
-            need, reason = page_needs_ocr(page, joined)
-            if need:
-                ocr_targets.append((len(page_line_records) - 1, idx, reason))
-
-    ocr_info = {"ocr_pages": 0, "reasons": Counter(), "error": ""}
-
-    if auto_ocr and ocr_targets:
-        own_worker = ocr_worker is None
-        worker = WinOcrWorker() if own_worker else ocr_worker
-        try:
-            if not worker.start():
-                ocr_info["error"] = worker.error_msg or "Windows 한국어 OCR을 시작할 수 없습니다."
-            else:
-                need_total = len(ocr_targets)
-                for done_i, (rec_idx, page_idx, reason) in enumerate(ocr_targets, start=1):
-                    if on_ocr_progress:
-                        on_ocr_progress(done_i, need_total, page_idx + 1, reason)
-                    ocr_lines = worker.recognize_pdf_page(doc[page_idx])
-                    if ocr_lines is not None and len(ocr_lines) > 0:
-                        page_line_records[rec_idx][2] = ocr_lines
-                        ocr_info["ocr_pages"] += 1
-                        ocr_info["reasons"][reason] += 1
-        finally:
-            if own_worker:
-                worker.close()
+        page_line_records.append((idx + 1, H, lines_out))
 
     margin_removed = Counter()
 
@@ -792,7 +385,7 @@ def extract_pdf_pages_with_margin_filter(
             for pnum, _, lns in page_line_records
             if lns
         ]
-        return pages_raw, margin_removed, ocr_info
+        return pages_raw, margin_removed
 
     top_band_counts = Counter()
     bot_band_counts = Counter()
@@ -856,7 +449,7 @@ def extract_pdf_pages_with_margin_filter(
         if kept:
             pages_raw.append((pnum, "\n".join(kept)))
 
-    return pages_raw, margin_removed, ocr_info
+    return pages_raw, margin_removed
 
 
 def split_existing_txt_to_pages(raw_text: str):
@@ -1072,7 +665,7 @@ def clean_document_pages(
 
                 if not buffer:
                     buffer = line
-                elif is_new_block_line(line, buffer):
+                elif is_new_block_line(line):
                     flush_buffer()
                     buffer = line
                 elif re.search(r"[\.!\?。:：]$", buffer):
@@ -1102,19 +695,18 @@ def clean_document_pages(
 
     if fix_spacing:
         result = re.sub(
-            r"(?<![가-힣])([가-힣](?:[ \t][가-힣]){2,})(?![가-힣])",
-            lambda m: m.group(1).replace(" ", "").replace("\t", ""),
+            r"(?<![가-힣])([가-힣](?:\s[가-힣]){2,})(?![가-힣])",
+            lambda m: m.group(1).replace(" ", ""),
             result,
         )
         result = re.sub(r"[ \t]{2,}", " ", result)
 
     if fix_punct:
-        result = re.sub(r"[ \t]+([,\.\!\?;:：\)])", r"\1", result)
-        result = re.sub(r"([\(])[ \t]+", r"\1", result)
-        result = re.sub(r"'[ \t]+([^'\n]+?)[ \t]+'", r"'\1'", result)
-        result = re.sub(r'"[ \t]+([^"\n]+?)[ \t]+"', r'"\1"', result)
+        result = re.sub(r"\s+([,\.\!\?;:：\)])", r"\1", result)
+        result = re.sub(r"([\(])\s+", r"\1", result)
+        result = re.sub(r"'\s+([^']+?)\s+'", r"'\1'", result)
+        result = re.sub(r'"\s+([^"]+?)\s+"', r'"\1"', result)
 
-    result = sanitize_extracted_text(result)
     result = re.sub(r"\n{3,}", "\n\n", result)
     return result.strip(), removed_stats
 
@@ -1129,13 +721,9 @@ def process_single_file(
     keep_page_markers: bool = False,
     custom_remove_lines=None,
     max_pages=None,
-    auto_ocr: bool = True,
-    on_ocr_progress=None,
-    ocr_worker=None,
 ):
     ext = os.path.splitext(file_path)[1].lower()
     total_removed = Counter()
-    ocr_info = {"ocr_pages": 0, "reasons": Counter(), "error": ""}
 
     if ext == ".pdf":
         if fitz is None:
@@ -1149,24 +737,19 @@ def process_single_file(
 
         raw_chunks = []
         for idx in range(limit):
-            raw_p = sanitize_extracted_text(doc[idx].get_text("text")).strip()
+            raw_p = doc[idx].get_text("text").strip()
             if raw_p:
                 raw_chunks.append(f"--- [Page {idx + 1}] ---\n{raw_p}")
         raw_preview = "\n\n".join(raw_chunks)
 
-        pages_raw, margin_stats, ocr_info = extract_pdf_pages_with_margin_filter(
-            doc,
-            remove_headers_footers=remove_headers_footers,
-            max_pages=max_pages,
-            auto_ocr=auto_ocr,
-            on_ocr_progress=on_ocr_progress,
-            ocr_worker=ocr_worker,
+        pages_raw, margin_stats = extract_pdf_pages_with_margin_filter(
+            doc, remove_headers_footers=remove_headers_footers, max_pages=max_pages
         )
         doc.close()
         total_removed.update(margin_stats)
     else:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            raw_content = sanitize_extracted_text(f.read())
+            raw_content = f.read()
         pages_all = split_existing_txt_to_pages(raw_content)
         total_pages = len(pages_all)
         pages_raw = pages_all if max_pages is None else pages_all[:max_pages]
@@ -1186,7 +769,7 @@ def process_single_file(
         custom_remove_lines=custom_remove_lines,
     )
     total_removed.update(text_stats)
-    return raw_preview, clean_text, total_removed, total_pages, ocr_info
+    return raw_preview, clean_text, total_removed, total_pages
 
 
 def collect_supported_paths(raw_paths):
@@ -1233,7 +816,7 @@ class PreviewDialog(tk.Toplevel):
         top_info.pack(fill="x", padx=12, pady=(8, 4))
         ttk.Label(
             top_info,
-            text="왼쪽: 원본 추출 결과  |  오른쪽: 머리말·꼬리말 제거 및 문장 연결 보정 결과 (직접 수정 후 저장 가능)",
+            text="왼쪽: 원본 추출 결과  |  오른쪽: 선택한 출력 형식의 미리보기 (수정 후 별도 저장 가능)",
             font=("맑은 고딕", 9, "bold"),
         ).pack(anchor="w")
         if removed_summary:
@@ -1280,12 +863,40 @@ class PreviewDialog(tk.Toplevel):
         messagebox.showinfo("저장 완료", f"수정된 텍스트를 저장했습니다.\n{self.save_path}", parent=self)
 
 
+def save_result(path, text):
+    target = Path(path)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as f:
+        temporary = Path(f.name)
+        try:
+            f.write(text)
+            f.close()
+            os.replace(temporary, target)
+        finally:
+            f.close()
+            temporary.unlink(missing_ok=True)
+
+
+def formatted_file(path, fmt, options, max_pages=None, progress=None):
+    options = dict(options)
+    paddle = options.pop("paddle", False)
+    full_ocr = options.pop("full_ocr", False)
+    recheck = options.pop("ocr_recheck", False)
+    if fmt == "md" and Path(path).suffix.lower() == ".pdf":
+        from guide_markdown import convert
+        raw, body, stats, total = convert(path, max_pages, progress=progress, recheck=recheck, full_ocr=full_ocr, paddle=paddle)
+        return raw, f"# {Path(path).stem}\n\n{body}", stats, total
+    raw, body, stats, total = process_single_file(path, max_pages=max_pages, **options)
+    if fmt == "md":
+        body = f"# {Path(path).stem}\n\n{body}"
+    return raw, body, stats, total
+
+
 class PdfToTxtApp:
     def __init__(self, root: tk.Tk, initial_paths=None):
         self.root = root
-        self.root.title("PDF/TXT 일괄 변환·정리 도구 v3 (머리말 삭제 · 깨진폰트 자동OCR · 드래그 앤 드롭)")
-        self.root.geometry("900x790")
-        self.root.minsize(780, 680)
+        self.root.title("PDF → Markdown / TXT 변환기 v6")
+        self.root.geometry("880x760")
+        self.root.minsize(780, 650)
 
         ico = resource_path("app_icon.ico")
         if os.path.exists(ico):
@@ -1294,11 +905,12 @@ class PdfToTxtApp:
             except Exception:
                 pass
 
+        self.ocr_mode = tk.StringVar(value="auto")
+        self.format_mode = tk.StringVar(value="Markdown")
         self.input_files = []
         self.output_dir = tk.StringVar(value=os.path.join(os.getcwd(), "output_txt"))
 
         self.opt_headers_footers = tk.BooleanVar(value=True)
-        self.opt_auto_ocr = tk.BooleanVar(value=True)
         self.opt_linebreaks = tk.BooleanVar(value=True)
         self.opt_spacing = tk.BooleanVar(value=True)
         self.opt_punct = tk.BooleanVar(value=True)
@@ -1326,10 +938,10 @@ class PdfToTxtApp:
 
         header = ttk.Frame(self.root)
         header.pack(fill="x", padx=12, pady=(10, 2))
-        ttk.Label(header, text="PDF / TXT 일괄 변환·정리 도구 v3", font=("맑은 고딕", 14, "bold")).pack(side="left")
+        ttk.Label(header, text="PDF → Markdown / TXT 변환기 v6", font=("맑은 고딕", 14, "bold")).pack(side="left")
         ttk.Label(
             header,
-            text="드래그 앤 드롭 · 매쪽 머리말 자동 삭제 · 깨진 폰트/스캔 자동 OCR · 문장 연결",
+            text="표 복원 · 대학별 책갈피 · 한국어 OCR",
             foreground="#4b5563",
             font=("맑은 고딕", 9),
         ).pack(side="left", padx=12, pady=(4, 0))
@@ -1374,9 +986,21 @@ class PdfToTxtApp:
         self.drop_hint_label.place(relx=0.5, rely=0.5, anchor="center")
 
         # 2. 보정 옵션
-        opt_frame = ttk.LabelFrame(self.root, text="2. 반복 머리말 삭제 및 한국어 문장 복원 옵션")
+        opt_frame = ttk.LabelFrame(self.root, text="2. 출력 형식 및 텍스트 정리 옵션")
         opt_frame.pack(fill="x", **pad)
 
+        formats = ttk.Frame(opt_frame)
+        formats.pack(fill="x", padx=14)
+        ttk.Label(formats, text="출력 형식").pack(side="left")
+        for mode in ("Markdown", "TXT", "둘 다"):
+            ttk.Radiobutton(formats, text=mode, value=mode, variable=self.format_mode).pack(side="left", padx=4)
+        ttk.Label(formats, text="PDF의 Markdown 변환에는 표 복원·쪽번호·자동 OCR 적용").pack(side="left", padx=10)
+        ocr_row = ttk.Frame(opt_frame)
+        ocr_row.pack(fill="x", padx=14, pady=2)
+        ttk.Label(ocr_row, text="Markdown OCR").pack(side="left")
+        for label, value in (("자동", "auto"), ("스캔 영역 재OCR 대조", "scan"),
+                             ("전체 재OCR 대조", "all"), ("PaddleOCR 전체 복원", "paddle")):
+            ttk.Radiobutton(ocr_row, text=label, value=value, variable=self.ocr_mode).pack(side="left", padx=6)
         opt_grid = ttk.Frame(opt_frame)
         opt_grid.pack(fill="x", padx=8, pady=6)
 
@@ -1388,43 +1012,37 @@ class PdfToTxtApp:
 
         ttk.Checkbutton(
             opt_grid,
-            text="글자 깨짐(폰트 매핑 오류)·스캔 이미지 페이지 자동 OCR 복원 (Windows 300 DPI 한국어 OCR)",
-            variable=self.opt_auto_ocr,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=2)
-
-        ttk.Checkbutton(
-            opt_grid,
             text="줄바꿈·쪽바꿈 끊긴 문장 자동 연결 (조사·어미·어절 조각 복원)",
             variable=self.opt_linebreaks,
-        ).grid(row=2, column=0, sticky="w", padx=8, pady=2)
+        ).grid(row=1, column=0, sticky="w", padx=8, pady=2)
         ttk.Checkbutton(
             opt_grid,
             text="한글 자간 깨짐 복원 (예: 교 육 과 정 → 교육과정)",
             variable=self.opt_spacing,
-        ).grid(row=2, column=1, sticky="w", padx=8, pady=2)
+        ).grid(row=1, column=1, sticky="w", padx=8, pady=2)
 
         ttk.Checkbutton(
             opt_grid,
             text="문장부호·괄호 앞뒤 공백 정리",
             variable=self.opt_punct,
-        ).grid(row=3, column=0, sticky="w", padx=8, pady=2)
+        ).grid(row=2, column=0, sticky="w", padx=8, pady=2)
         ttk.Checkbutton(
             opt_grid,
             text="단독 쪽번호 자동 제거",
             variable=self.opt_pagenum,
-        ).grid(row=3, column=1, sticky="w", padx=8, pady=2)
+        ).grid(row=2, column=1, sticky="w", padx=8, pady=2)
 
         ttk.Checkbutton(
             opt_grid,
             text="쪽 구분선(--- [Page N] ---) 유지 (끄면 쪽 넘어가는 세특 문장이 자연스럽게 이어집니다)",
             variable=self.opt_keep_page_markers,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=2)
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=2)
 
         ttk.Checkbutton(
             opt_grid,
-            text="모든 결과물을 하나의 통합 TXT 파일(통합_변환결과.txt)로도 저장",
+            text="형식별 통합 파일로도 저장",
             variable=self.opt_merge,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 2))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 2))
 
         custom_frame = ttk.Frame(opt_frame)
         custom_frame.pack(fill="x", padx=12, pady=(2, 8))
@@ -1589,81 +1207,32 @@ class PdfToTxtApp:
             return
         file_path = self.input_files[sel[0]]
         filename = os.path.basename(file_path)
-        txt_path = self._build_output_path(file_path, self.output_dir.get())
-        custom_lines = self._get_custom_remove_lines()
-        opts = {
-            "fix_linebreaks": self.opt_linebreaks.get(),
-            "fix_spacing": self.opt_spacing.get(),
-            "fix_punct": self.opt_punct.get(),
-            "remove_page_num": self.opt_pagenum.get(),
-            "remove_headers_footers": self.opt_headers_footers.get(),
-            "keep_page_markers": self.opt_keep_page_markers.get(),
-            "auto_ocr": self.opt_auto_ocr.get(),
-            "custom_remove_lines": custom_lines,
-        }
-
-        self._append_log(f"[미리보기] {filename} 분석 중... (폰트 깨짐 페이지가 있으면 자동 OCR을 수행합니다)")
-        self.root.configure(cursor="watch")
-
-        def _preview_worker():
-            try:
-                max_pages = 15
-
-                def _on_ocr(done, total, pnum, reason):
-                    if done == 1 or done == total or done % 5 == 0:
-                        self.log(f"  └ [미리보기 OCR] {filename}: {done}/{total}쪽 처리 중 ({pnum}쪽 · {reason})")
-
-                raw_preview, clean_text, removed_stats, total_pages, ocr_info = process_single_file(
-                    file_path,
-                    max_pages=max_pages,
-                    on_ocr_progress=_on_ocr,
-                    **opts,
-                )
-
-                note = (
-                    f"\n\n... (미리보기는 처음 {min(max_pages, total_pages)}/{total_pages}쪽만 표시합니다)"
-                    if total_pages > max_pages
-                    else ""
-                )
-                top_removed = ", ".join(f"{k}({v}회)" for k, v in removed_stats.most_common(5))
-                summary_parts = [
-                    f"자동 삭제된 반복 머리말·꼬리말: 총 {sum(removed_stats.values())}건"
-                    + (f" [{top_removed}]" if top_removed else "")
-                ]
-                if ocr_info.get("ocr_pages", 0) > 0:
-                    reasons_str = ", ".join(
-                        f"{k} {v}쪽" for k, v in ocr_info["reasons"].most_common()
-                    )
-                    summary_parts.insert(
-                        0, f"자동 OCR 복원: {ocr_info['ocr_pages']}쪽 ({reasons_str})"
-                    )
-                elif ocr_info.get("error"):
-                    summary_parts.insert(0, f"OCR 경고: {ocr_info['error']}")
-
-                summary = "  |  ".join(summary_parts)
-
-                def _open_dialog():
-                    self.root.configure(cursor="")
-                    PreviewDialog(
-                        self.root,
-                        filename,
-                        raw_preview + note,
-                        clean_text + note,
-                        txt_path,
-                        removed_summary=summary,
-                    )
-
-                self.root.after(0, _open_dialog)
-            except Exception as e:
-                err_msg = str(e)
-
-                def _show_err():
-                    self.root.configure(cursor="")
-                    messagebox.showerror("미리보기 오류", err_msg)
-
-                self.root.after(0, _show_err)
-
-        threading.Thread(target=_preview_worker, daemon=True).start()
+        fmt = "txt" if self.format_mode.get() == "TXT" else "md"
+        txt_path = str(Path(self._build_output_path(file_path, self.output_dir.get())).with_suffix(".미리보기." + fmt))
+        try:
+            max_pages = 3
+            raw_preview, clean_text, removed_stats, total_pages = formatted_file(
+                file_path, fmt, self.options(), max_pages=max_pages)
+            note = (
+                f"\n\n... (미리보기는 처음 {min(max_pages, total_pages)}/{total_pages}쪽만 표시합니다)"
+                if total_pages > max_pages
+                else ""
+            )
+            top_removed = ", ".join(f"{k}({v}회)" for k, v in removed_stats.most_common(5))
+            summary = (
+                f"자동 삭제된 반복 머리말·꼬리말: 총 {sum(removed_stats.values())}건"
+                + (f"  [주요 항목: {top_removed}]" if top_removed else "")
+            )
+            PreviewDialog(
+                self.root,
+                filename,
+                raw_preview + note,
+                clean_text + note,
+                txt_path,
+                removed_summary=("Markdown · PDF 원본 쪽번호 기준" if fmt == "md" else summary),
+            )
+        except Exception as e:
+            messagebox.showerror("미리보기 오류", str(e))
 
     def start_conversion(self):
         if not self.input_files:
@@ -1673,105 +1242,58 @@ class PdfToTxtApp:
         self.start_btn.configure(state="disabled")
         self.progress["value"] = 0
         self.progress["maximum"] = len(self.input_files)
-        custom_lines = self._get_custom_remove_lines()
-        opts = {
-            "fix_linebreaks": self.opt_linebreaks.get(),
-            "fix_spacing": self.opt_spacing.get(),
-            "fix_punct": self.opt_punct.get(),
-            "remove_page_num": self.opt_pagenum.get(),
-            "remove_headers_footers": self.opt_headers_footers.get(),
-            "keep_page_markers": self.opt_keep_page_markers.get(),
-            "auto_ocr": self.opt_auto_ocr.get(),
-            "merge": self.opt_merge.get(),
-        }
-        threading.Thread(target=self._run_worker, args=(custom_lines, opts), daemon=True).start()
+        formats = {"Markdown": ["md"], "TXT": ["txt"], "둘 다": ["md", "txt"]}[self.format_mode.get()]
+        args = (tuple(self.input_files), self.output_dir.get(), self.options(), formats, self.opt_merge.get())
+        threading.Thread(target=self._run_worker, args=args, daemon=True).start()
 
-    def _run_worker(self, custom_lines, opts):
-        out_dir = self.output_dir.get()
-        os.makedirs(out_dir, exist_ok=True)
-        merged_contents = []
-        total_src_bytes = 0
-        total_txt_bytes = 0
+    def options(self):
+        return dict(paddle=self.ocr_mode.get()=="paddle", ocr_recheck=self.ocr_mode.get()=="scan", full_ocr=self.ocr_mode.get()=="all", fix_linebreaks=self.opt_linebreaks.get(), fix_spacing=self.opt_spacing.get(),
+                    fix_punct=self.opt_punct.get(), remove_page_num=self.opt_pagenum.get(),
+                    remove_headers_footers=self.opt_headers_footers.get(),
+                    keep_page_markers=self.opt_keep_page_markers.get(),
+                    custom_remove_lines=self._get_custom_remove_lines())
 
-        self.log(f"=== 변환·정리 시작 (총 {len(self.input_files)}개) ===")
-
-        shared_ocr_worker = WinOcrWorker()
+    def _run_worker(self, files, out_dir, options, formats, merge):
+        merged = {fmt: [] for fmt in formats}
+        failures = 0
+        used = {Path(p).resolve() for p in files}
+        if merge:
+            used.update(Path(out_dir, "통합_변환결과." + fmt).resolve() for fmt in formats)
         try:
-            for idx, file_path in enumerate(self.input_files, start=1):
-                filename = os.path.basename(file_path)
-                txt_path = self._build_output_path(file_path, out_dir)
-
-                try:
-                    def _on_ocr(done, total, pnum, reason, fn=filename):
-                        if done == 1 or done == total or done % 10 == 0:
-                            self.log(
-                                f"  [OCR 자동 복원 중] {fn}: {done}/{total}쪽 ({pnum}쪽 · {reason})"
-                            )
-
-                    _, final_text, removed_stats, total_pages, ocr_info = process_single_file(
-                        file_path,
-                        fix_linebreaks=opts["fix_linebreaks"],
-                        fix_spacing=opts["fix_spacing"],
-                        fix_punct=opts["fix_punct"],
-                        remove_page_num=opts["remove_page_num"],
-                        remove_headers_footers=opts["remove_headers_footers"],
-                        keep_page_markers=opts["keep_page_markers"],
-                        custom_remove_lines=custom_lines,
-                        max_pages=None,
-                        auto_ocr=opts["auto_ocr"],
-                        on_ocr_progress=_on_ocr,
-                        ocr_worker=shared_ocr_worker,
-                    )
-
-                    if ocr_info.get("error"):
-                        self.log(f"  [OCR 경고] {filename}: {ocr_info['error']}")
-
-                    if not final_text.strip():
-                        self.log(f"[경고] {filename}: 추출된 텍스트가 없습니다 (스캔 이미지 PDF일 수 있음)")
-                    else:
-                        with open(txt_path, "w", encoding="utf-8") as f:
-                            f.write(final_text)
-
-                        src_size = os.path.getsize(file_path)
-                        txt_size = os.path.getsize(txt_path)
-                        total_src_bytes += src_size
-                        total_txt_bytes += txt_size
-
-                        removed_cnt = sum(removed_stats.values())
-                        top_items = ", ".join(f"{k}({v})" for k, v in removed_stats.most_common(4))
-                        ratio = (1 - txt_size / src_size) * 100 if src_size else 0
-                        ocr_cnt = ocr_info.get("ocr_pages", 0)
-                        ocr_tag = f", OCR 자동복원 {ocr_cnt}쪽" if ocr_cnt > 0 else ""
-                        self.log(
-                            f"[완료] {filename} ({total_pages}쪽{ocr_tag}) -> {os.path.basename(txt_path)} "
-                            f"({txt_size/1024:.1f}KB, {ratio:.1f}% 절감 | 머리말·꼬리말 {removed_cnt}건 자동 삭제)"
-                        )
-                        if top_items:
-                            self.log(f"       └ 주요 삭제 항목: {top_items}")
-
-                        if opts["merge"]:
-                            merged_contents.append(
-                                f"================ {filename} ================\n\n{final_text}"
-                            )
-
-                except Exception as e:
-                    self.log(f"[오류] {filename}: {e}")
-
-                self.root.after(0, lambda v=idx: self.progress.configure(value=v))
+            os.makedirs(out_dir, exist_ok=True)
+            for i, src in enumerate(files, 1):
+                for fmt in formats:
+                    try:
+                        _, body, _, pages = formatted_file(src, fmt, options, progress=self.log)
+                        base = Path(self._build_output_path(src, out_dir)).with_suffix("." + fmt)
+                        dest = base
+                        n = 1
+                        while dest.resolve() in used:
+                            n += 1
+                            dest = base.with_name(f"{base.stem}_{n}{base.suffix}")
+                        used.add(dest.resolve())
+                        save_result(dest, body)
+                        self.log(f"[완료] {dest.name} · {pages}쪽")
+                        if merge:
+                            merged[fmt].append(body if fmt == "md" else f"{Path(src).name}\n\n{body}")
+                    except Exception as error:
+                        failures += 1
+                        self.log(f"[오류] {Path(src).name} ({fmt}): {error}")
+                self.root.after(0, lambda v=i: self.progress.configure(value=v))
+            for fmt, bodies in merged.items():
+                if bodies:
+                    dest = Path(out_dir, "통합_변환결과." + fmt)
+                    if dest.resolve() in {Path(p).resolve() for p in files}:
+                        raise ValueError("통합 저장 경로가 입력 파일과 같습니다. 다른 출력 폴더를 지정하세요.")
+                    save_result(dest, "\n\n---\n\n".join(bodies))
+                    self.log(f"[통합 저장] {dest.name}")
+        except Exception as error:
+            failures += 1
+            self.log(f"[오류] {error}")
         finally:
-            shared_ocr_worker.close()
-
-        if opts["merge"] and merged_contents:
-            merged_path = os.path.join(out_dir, "통합_변환결과.txt")
-            with open(merged_path, "w", encoding="utf-8") as f:
-                f.write("\n\n\n".join(merged_contents))
-            self.log(f"[통합 저장 완료] 통합_변환결과.txt ({os.path.getsize(merged_path)/1024:.1f}KB)")
-
-        self.log(
-            f"=== 완료 | 총 용량: {total_src_bytes/1024/1024:.2f}MB -> {total_txt_bytes/1024/1024:.2f}MB ===\n"
-        )
-        self.root.after(0, lambda: self.start_btn.configure(state="normal"))
-        self.root.after(0, lambda: messagebox.showinfo("완료", "모든 파일의 변환·정리가 완료되었습니다!"))
+            self.root.after(0, lambda: self.start_btn.configure(state="normal"))
+            msg = f"오류 {failures}건 · 로그를 확인해 주세요." if failures else "변환 결과를 저장했습니다."
+            self.root.after(0, lambda: messagebox.showinfo("변환 결과", msg))
 
 
 def create_root():

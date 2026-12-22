@@ -7,3 +7,10 @@ dist/
 *.spec
 *.exe
 통합_변환결과.txt
+
+.paddle/
+.uvtools/
+*.log
+*.pdf
+*.zip
+output_md/
