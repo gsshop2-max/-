@@ -57,7 +57,14 @@ function Find-RealPython {
     return $null
 }
 
-$realPy = Find-RealPython
+$realPy = Join-Path $PSScriptRoot ".paddle\Scripts\python.exe"
+if (Test-Path -LiteralPath $realPy) {
+    # Older OCR-only environments may lack the GUI and PDF dependencies.
+    & $realPy -c "import fitz, pdfplumber, numpy, tkinterdnd2; from pypdfium2 import PdfTextObj" 2>$null
+    if ($LASTEXITCODE -ne 0) { $realPy = Find-RealPython }
+} else {
+    $realPy = Find-RealPython
+}
 if (-not $realPy) {
     Write-Host "[오류] 설치된 Python을 찾지 못했습니다." -ForegroundColor Red
     Read-Host "엔터를 눌러 닫기"

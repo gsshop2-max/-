@@ -45,6 +45,19 @@ def restore(source,img,boxes,raw,broken,layout,engine):
     rows=lines_of(boxes)
     if not rows:
         return '> 〔검토〕 PaddleOCR 인식 글자 없음\n\n'+raw
+    try:
+        if broken or len(compact(raw))<20:
+            from scan_forms import admissions
+            structured=admissions(img,boxes)
+        else:
+            from ruled_scans import ruled
+            structured=ruled(source,img,boxes)
+        if structured:
+            return structured
+    except Exception as error:
+        # Unsupported layouts must not abort a multi-page conversion.
+        import logging
+        logging.getLogger(__name__).warning('Page layout fallback: %s',error)
     if broken or len(compact(raw))<20:
         from table_layout import image_ocr
         class Cells:

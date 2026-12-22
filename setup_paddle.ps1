@@ -59,8 +59,8 @@ if (!(Test-Path .paddle\Scripts\python.exe)) {
     & $uv venv --python 3.12 .paddle
     if ($LASTEXITCODE) { throw "Python 3.12 환경 준비 오류" }
 }
-& $uv pip install --python .paddle\Scripts\python.exe paddlepaddle==3.2.2 opencv-python-headless==4.11.0.86 PyYAML==6.0.2 numpy==1.26.4 protobuf==5.29.5 httpx==0.28.1
+& $uv pip install --python .paddle\Scripts\python.exe paddlepaddle==3.2.2 opencv-python-headless==4.11.0.86 PyYAML==6.0.2 numpy==1.26.4 protobuf==5.29.5 httpx==0.28.1 setuptools==80.10.2 wheel pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" tkinterdnd2
 if ($LASTEXITCODE) { throw "PaddleOCR 설치 오류" }
-& .\.paddle\Scripts\python.exe -c "from paddle_worker import Engine; Engine()"
+& .\.paddle\Scripts\python.exe -c "import fitz, pdfplumber, tkinterdnd2; from pypdfium2 import PdfTextObj; from paddle_worker import Engine; Engine()"
 if ($LASTEXITCODE) { throw "한국어 모델을 불러올 수 없습니다." }
 Write-Host "PaddleOCR 준비 완료. 1번 실행 후 Markdown에서 PaddleOCR를 선택하세요."
