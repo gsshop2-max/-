@@ -170,7 +170,7 @@ def resource_path(relative_path: str) -> str:
 def normalize_sig(text: str) -> str:
     """숫자, 괄호 변형, 글머리 기호, 공백을 제거해 OCR 오차에도 동일한 시그니처 생성."""
     return re.sub(
-        r"[\d•·⋅▪▫■□●○◆◇\-–—|~_/\\\[\]【】「」『』()（）.,:;!?'\"""''\s]+",
+        r"[\d•·⋅▪▫■□●○◆◇\-–—|~_/\\\[\]【】「」『』()（）.,:;!?'\x22\s]+",
         "",
         text,
     )
@@ -876,14 +876,15 @@ def save_result(path, text):
             temporary.unlink(missing_ok=True)
 
 
-def formatted_file(path, fmt, options, max_pages=None, progress=None):
+def formatted_file(path, fmt, options, max_pages=None, progress=None, assets=None):
     options = dict(options)
+    structure = options.pop("structure", True)
     paddle = options.pop("paddle", False)
     full_ocr = options.pop("full_ocr", False)
     recheck = options.pop("ocr_recheck", False)
     if fmt == "md" and Path(path).suffix.lower() == ".pdf":
         from guide_markdown import convert
-        raw, body, stats, total = convert(path, max_pages, progress=progress, recheck=recheck, full_ocr=full_ocr, paddle=paddle)
+        raw, body, stats, total = convert(path, max_pages, progress=progress, recheck=recheck, full_ocr=full_ocr, paddle=paddle, assets=assets, structure=structure)
         return raw, f"# {Path(path).stem}\n\n{body}", stats, total
     raw, body, stats, total = process_single_file(path, max_pages=max_pages, **options)
     if fmt == "md":
@@ -894,7 +895,7 @@ def formatted_file(path, fmt, options, max_pages=None, progress=None):
 class PdfToTxtApp:
     def __init__(self, root: tk.Tk, initial_paths=None):
         self.root = root
-        self.root.title("PDF → Markdown / TXT 변환기 v6")
+        self.root.title("PDF → Markdown / TXT 변환기 v7")
         self.root.geometry("880x760")
         self.root.minsize(780, 650)
 
@@ -905,6 +906,7 @@ class PdfToTxtApp:
             except Exception:
                 pass
 
+        self.structure = tk.BooleanVar(value=True)
         self.ocr_mode = tk.StringVar(value="auto")
         self.format_mode = tk.StringVar(value="Markdown")
         self.input_files = []
@@ -938,7 +940,7 @@ class PdfToTxtApp:
 
         header = ttk.Frame(self.root)
         header.pack(fill="x", padx=12, pady=(10, 2))
-        ttk.Label(header, text="PDF → Markdown / TXT 변환기 v6", font=("맑은 고딕", 14, "bold")).pack(side="left")
+        ttk.Label(header, text="PDF → Markdown / TXT 변환기 v7", font=("맑은 고딕", 14, "bold")).pack(side="left")
         ttk.Label(
             header,
             text="표 복원 · 대학별 책갈피 · 한국어 OCR",
@@ -994,7 +996,7 @@ class PdfToTxtApp:
         ttk.Label(formats, text="출력 형식").pack(side="left")
         for mode in ("Markdown", "TXT", "둘 다"):
             ttk.Radiobutton(formats, text=mode, value=mode, variable=self.format_mode).pack(side="left", padx=4)
-        ttk.Label(formats, text="PDF의 Markdown 변환에는 표 복원·쪽번호·자동 OCR 적용").pack(side="left", padx=10)
+        ttk.Checkbutton(formats, text="스캔 표·그래프 복원 및 원본 이미지 저장 (Markdown)", variable=self.structure).pack(side="left", padx=10)
         ocr_row = ttk.Frame(opt_frame)
         ocr_row.pack(fill="x", padx=14, pady=2)
         ttk.Label(ocr_row, text="Markdown OCR").pack(side="left")
@@ -1247,7 +1249,7 @@ class PdfToTxtApp:
         threading.Thread(target=self._run_worker, args=args, daemon=True).start()
 
     def options(self):
-        return dict(paddle=self.ocr_mode.get()=="paddle", ocr_recheck=self.ocr_mode.get()=="scan", full_ocr=self.ocr_mode.get()=="all", fix_linebreaks=self.opt_linebreaks.get(), fix_spacing=self.opt_spacing.get(),
+        return dict(structure=self.structure.get(), paddle=self.ocr_mode.get()=="paddle", ocr_recheck=self.ocr_mode.get()=="scan", full_ocr=self.ocr_mode.get()=="all", fix_linebreaks=self.opt_linebreaks.get(), fix_spacing=self.opt_spacing.get(),
                     fix_punct=self.opt_punct.get(), remove_page_num=self.opt_pagenum.get(),
                     remove_headers_footers=self.opt_headers_footers.get(),
                     keep_page_markers=self.opt_keep_page_markers.get(),
@@ -1264,7 +1266,6 @@ class PdfToTxtApp:
             for i, src in enumerate(files, 1):
                 for fmt in formats:
                     try:
-                        _, body, _, pages = formatted_file(src, fmt, options, progress=self.log)
                         base = Path(self._build_output_path(src, out_dir)).with_suffix("." + fmt)
                         dest = base
                         n = 1
@@ -1272,6 +1273,7 @@ class PdfToTxtApp:
                             n += 1
                             dest = base.with_name(f"{base.stem}_{n}{base.suffix}")
                         used.add(dest.resolve())
+                        _, body, _, pages = formatted_file(src, fmt, options, progress=self.log, assets=dest.with_name(dest.stem+"_images"))
                         save_result(dest, body)
                         self.log(f"[완료] {dest.name} · {pages}쪽")
                         if merge:

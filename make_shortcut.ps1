@@ -1,11 +1,11 @@
 ﻿$ErrorActionPreference = "Continue"
 $scriptDir = (Get-Location).Path
 $desktop = [Environment]::GetFolderPath("Desktop")
-$shortcutPath = Join-Path $desktop "PDF-Markdown 변환기 v6.lnk"
+$shortcutPath = Join-Path $desktop "PDF-Markdown 변환기 v7.lnk"
 $icoPath = Join-Path $scriptDir "app_icon.ico"
 $appPy = Join-Path $scriptDir "pdf_to_txt_app.py"
 
-Write-Host "=== PDF-Markdown 변환기 v6 바탕화면 아이콘 생성 ===" -ForegroundColor Cyan
+Write-Host "=== PDF-Markdown 변환기 v7 바탕화면 아이콘 생성 ===" -ForegroundColor Cyan
 Write-Host "작업 폴더: $scriptDir"
 
 if (-not (Test-Path $appPy)) {
@@ -81,11 +81,11 @@ if (-not $realPy) {
 
 Write-Host "발견된 Python: $realPy" -ForegroundColor Gray
 
-& $realPy -c "import fitz, pdfplumber, numpy; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
+& $realPy -c "import fitz, pdfplumber, numpy, cv2; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "최초 1회 필수 라이브러리(pymupdf)를 설치합니다... 잠시만 기다려 주세요." -ForegroundColor Cyan
-    & $realPy -m pip install --upgrade pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" numpy
-    & $realPy -c "import fitz, pdfplumber, numpy; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
+    & $realPy -m pip install --upgrade pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" numpy opencv-python-headless
+    & $realPy -c "import fitz, pdfplumber, numpy, cv2; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[오류] pymupdf 설치에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요." -ForegroundColor Red
         Read-Host "엔터를 눌러 닫기"
@@ -116,7 +116,7 @@ try {
     if (Test-Path $icoPath) {
         $shortcut.IconLocation = "$icoPath,0"
     }
-    $shortcut.Description = "PDF/TXT 일괄 변환·정리 도구 v6 (머리말 삭제·드래그앤드롭)"
+    $shortcut.Description = "PDF/TXT 일괄 변환·정리 도구 v7 (머리말 삭제·드래그앤드롭)"
     $shortcut.Save()
 
     Write-Host ""

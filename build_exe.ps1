@@ -58,7 +58,7 @@ if (-not $realPy) {
 }
 
 Write-Host "[1/3] 필수 패키지(pymupdf, tkinterdnd2, pyinstaller) 설치 중..." -ForegroundColor Cyan
-& $realPy -m pip install --upgrade pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" numpy tkinterdnd2 pyinstaller
+& $realPy -m pip install --upgrade pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" numpy opencv-python-headless tkinterdnd2 pyinstaller
 
 $extraArgs = @()
 & $realPy -c "import tkinterdnd2" 2>$null
@@ -67,15 +67,15 @@ if ($LASTEXITCODE -eq 0) {
     $extraArgs += "tkinterdnd2"
 }
 
-Write-Host "[2/3] 독립 실행 프로그램(PDF_MD_변환기_v6.exe) 빌드 중... (약 30초~1분 소요)" -ForegroundColor Cyan
-& $realPy -m PyInstaller --noconfirm --onefile --windowed --icon="app_icon.ico" --add-data "app_icon.ico;." --add-data "ocr.ps1;." --collect-all pypdfium2_raw --collect-all pdfplumber @extraArgs --name "PDF_MD_변환기_v6" "pdf_to_txt_app.py"
+Write-Host "[2/3] 독립 실행 프로그램(PDF_MD_변환기_v7.exe) 빌드 중... (약 30초~1분 소요)" -ForegroundColor Cyan
+& $realPy -m PyInstaller --noconfirm --onefile --windowed --icon="app_icon.ico" --add-data "app_icon.ico;." --add-data "ocr.ps1;." --collect-all pypdfium2_raw --collect-all pdfplumber @extraArgs --name "PDF_MD_변환기_v7" "pdf_to_txt_app.py"
 
-$builtExe = Join-Path $scriptDir "dist\PDF_MD_변환기_v6.exe"
-$finalExe = Join-Path $scriptDir "PDF_MD_변환기_v6.exe"
+$builtExe = Join-Path $scriptDir "dist\PDF_MD_변환기_v7.exe"
+$finalExe = Join-Path $scriptDir "PDF_MD_변환기_v7.exe"
 if (Test-Path $builtExe) {
     Copy-Item $builtExe $finalExe -Force
     Write-Host ""
-    Write-Host "[3/3] 빌드 완료! 'PDF_MD_변환기_v6.exe'가 생성되었습니다." -ForegroundColor Green
+    Write-Host "[3/3] 빌드 완료! 'PDF_MD_변환기_v7.exe'가 생성되었습니다." -ForegroundColor Green
     Start-Process explorer.exe "/select,`"$finalExe`""
 } else {
     Write-Host "[오류] EXE 파일 생성에 실패했습니다. 위 메시지를 확인해 주세요." -ForegroundColor Red

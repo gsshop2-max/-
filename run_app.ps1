@@ -71,13 +71,13 @@ if (-not $realPy) {
     exit 1
 }
 
-& $realPy -c "import fitz, pdfplumber, numpy; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
+& $realPy -c "import fitz, pdfplumber, numpy, cv2; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "최초 1회 필수 라이브러리(pymupdf)를 설치합니다..." -ForegroundColor Cyan
-    & $realPy -m pip install --upgrade pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" numpy
+    & $realPy -m pip install --upgrade pymupdf "pdfplumber>=0.11,<0.12" "pypdfium2>=5.13,<6" numpy opencv-python-headless
 }
 
-& $realPy -c "import fitz, pdfplumber, numpy; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
+& $realPy -c "import fitz, pdfplumber, numpy, cv2; from pypdfium2 import PdfTextObj; from importlib.metadata import version; assert (5,13) <= tuple(map(int,version('pypdfium2').split('.')[:2])) < (6,0)" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[오류] 변환 라이브러리를 설치하지 못했습니다. 설치 로그와 인터넷 연결을 확인해 주세요."
     exit 1

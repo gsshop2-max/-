@@ -157,7 +157,7 @@ def layout(page, *, inferred_only=False, inserts=()):
     return reading_order(blocks,page.width,typical)
 
 
-def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_ocr=False, paddle=False):
+def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_ocr=False, paddle=False, assets=None, structure=True):
     with ExitStack() as stack:
         document = pdfium.PdfDocument(path)
         stack.callback(document.close)
@@ -197,10 +197,34 @@ def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_oc
                 broken = damaged(raw) or any("(cid:" in c["text"] for c in source.chars)
             except Exception:
                 broken = damaged(raw)
-            if paddle:
+            structured=""
+            flagged=False
+            img=None
+            scan=structure and any(im["width"]*im["height"]>.18*source.width*source.height for im in source.images)
+            if scan or paddle:
                 scale=min(2.6,2900/max(page.get_size()))
                 img=page.render(scale=scale).to_pil().convert("RGB")
-                boxes=engine.infer(img)
+            boxes=engine.infer(img) if paddle else None
+            if scan:
+                from structure import analyze,save_image
+                try:
+                    # Prefer the dedicated admissions layout over a generic grid.
+                    if paddle and boxes:
+                        from scan_forms import admissions
+                        try:
+                            structured=admissions(img,boxes)
+                        except (ValueError,TypeError,IndexError):
+                            structured=""
+                    if structured:
+                        flagged=True
+                    else:
+                        structured,flagged=analyze(source,img,ocr,boxes,engine if paddle else None,broken)
+                except Exception as exc:
+                    flagged=True
+                    if progress:progress(f"{i+1}쪽 구조 분석 실패 · {exc}")
+            if structured:
+                body=structured
+            elif paddle:
                 body=restore(source,img,boxes,raw,broken,layout,engine)
             elif short_layer or broken:
                 try:
@@ -247,6 +271,10 @@ def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_oc
                     if short_layer:
                         body+="\n\n기존 PDF 텍스트층\n\n"+raw
                     body+="\n\n"+note
+            if flagged:
+                discrepancy=True
+                body+="\n\n> 〔검토〕 "+("이미지에서 복원한 표·그래프의 항목과 수치를 확인하세요." if structured else "표·도형의 구조를 확정하지 못했습니다.")
+                if assets:body+=save_image(img,assets,i+1)
             pages[i].close()
             if discrepancy or any(tag in body for tag in ("> 표 검토 필요","> 한국어 OCR","> OCR","> 표 배치 복원 실패","〔원문 확인〕","〔행 위치 확인〕","〔셀 OCR〕","원문 표 대조 필요")):
                 review.append(str(i+1))
