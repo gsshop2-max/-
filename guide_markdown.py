@@ -157,12 +157,22 @@ def layout(page, *, inferred_only=False, inserts=()):
     return reading_order(blocks,page.width,typical)
 
 
-def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_ocr=False, paddle=False, assets=None, structure=True):
+def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_ocr=False, paddle=False, assets=None, structure=True,
+            cache_dir=None, report_path=None, stop=None):
+    import time
+    from quality import Checkpoints, InterruptedConversion, inspect_page, report
+    started=time.monotonic()
+    hits=0
+    records=[]
     with ExitStack() as stack:
+        cache=None
+        if cache_dir and max_pages is None:
+            cache=Checkpoints(cache_dir,path,assets,dict(paddle=paddle,structure=structure,
+                                                       full_ocr=full_ocr,recheck=recheck))
+            stack.callback(cache.close)
         document = pdfium.PdfDocument(path)
         stack.callback(document.close)
-        pdf = stack.enter_context(pdfplumber.open(path))
-        pages = pdf.pages
+        pages = None
         titles = {}
         for mark in document.get_toc():
             dest = mark.get_dest()
@@ -172,17 +182,29 @@ def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_oc
         ocr = KoreanOCR(stack)
         if paddle:
             from paddle_mode import Paddle, restore
-            engine=Paddle(stack)
+            engine=None
         result, raw_preview, review = [], [], []
         end = min(len(document), first + max_pages) if max_pages is not None else len(document)
         for i in range(first, end):
+            if stop is not None and stop.is_set():
+                raise InterruptedConversion()
             if progress and (paddle or i == first or (i+1)%10 == 0):
                 progress(f"{Path(path).name} · {i+1}/{len(document)}쪽")
+            label = titles.get(i, label)
+            cached=cache.read(i+1) if cache else None
+            if cached:
+                hits+=1
+                result.append(cached['text'])
+                records.append(cached['info'])
+                if cached['info']['review']:review.append(str(i+1))
+                continue
+            if paddle and engine is None:engine=Paddle(stack)
+            if pages is None:
+                pages=stack.enter_context(pdfplumber.open(path)).pages
             page = document[i]
             textpage = page.get_textpage()
             raw = textpage.get_text_bounded().strip()
             textpage.close()
-            label = titles.get(i, label)
             heading = f"## {label + ' · ' if label else ''}PDF {i+1}쪽"
             if max_pages is not None:
                 raw_preview.append(f"{heading}\n\n{raw}")
@@ -275,16 +297,23 @@ def convert(path, max_pages=None, first=0, progress=None, recheck=False, full_oc
                 discrepancy=True
                 body+="\n\n> 〔검토〕 "+("이미지에서 복원한 표·그래프의 항목과 수치를 확인하세요." if structured else "표·도형의 구조를 확정하지 못했습니다.")
                 if assets:body+=save_image(img,assets,i+1)
+            info=inspect_page(raw,body,boxes)
+            if info['issues']:
+                discrepancy=True
+                body+="\n\n> 숫자·구조 검토 · "+" / ".join(info['issues'])
             pages[i].close()
             if discrepancy or any(tag in body for tag in ("> 표 검토 필요","> 한국어 OCR","> OCR","> 표 배치 복원 실패","〔원문 확인〕","〔행 위치 확인〕","〔셀 OCR〕","원문 표 대조 필요")):
                 review.append(str(i+1))
             page.close()
             result.append(heading+"\n\n"+body)
+            info.update(page=i+1,review=bool(review and review[-1]==str(i+1)))
+            records.append(info)
+            if cache and '일부 처리 실패' not in info['issues'] and 'OCR로 인식된 글자 없음' not in body and '이미지 인식 실패' not in body:
+                cache.write(i+1,dict(text=result[-1],info=info),flagged)
+        if report_path:report(report_path,records,hits,time.monotonic()-started)
+        if hits and progress:progress(f"저장된 결과 {hits}쪽 재사용")
         if paddle:
             result.insert(0,"> PaddleOCR 한국어 · 전체 페이지 재인식 및 PDF 원문 결합 · 숫자와 표는 원본 확인 권장")
         if review:
             result.insert(0,"> 표·OCR 원문 대조 권장 (PDF 쪽번호) · "+", ".join(review))
         return "\n\n".join(raw_preview), "\n\n".join(result), Counter(), len(document)
-
-
-

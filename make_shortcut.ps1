@@ -1,11 +1,11 @@
 ﻿$ErrorActionPreference = "Continue"
 $scriptDir = (Get-Location).Path
 $desktop = [Environment]::GetFolderPath("Desktop")
-$shortcutPath = Join-Path $desktop "PDF-Markdown 변환기 v7.lnk"
+$shortcutPath = Join-Path $desktop "PDF-Markdown 변환기 v8.lnk"
 $icoPath = Join-Path $scriptDir "app_icon.ico"
 $appPy = Join-Path $scriptDir "pdf_to_txt_app.py"
 
-Write-Host "=== PDF-Markdown 변환기 v7 바탕화면 아이콘 생성 ===" -ForegroundColor Cyan
+Write-Host "=== PDF-Markdown 변환기 v8 바탕화면 아이콘 생성 ===" -ForegroundColor Cyan
 Write-Host "작업 폴더: $scriptDir"
 
 if (-not (Test-Path $appPy)) {
@@ -116,7 +116,7 @@ try {
     if (Test-Path $icoPath) {
         $shortcut.IconLocation = "$icoPath,0"
     }
-    $shortcut.Description = "PDF/TXT 일괄 변환·정리 도구 v7 (머리말 삭제·드래그앤드롭)"
+    $shortcut.Description = "PDF/TXT 일괄 변환·정리 도구 v8 (머리말 삭제·드래그앤드롭)"
     $shortcut.Save()
 
     Write-Host ""

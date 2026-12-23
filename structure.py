@@ -91,7 +91,11 @@ def table_text(cells,tokens,img,ocr,engine,native):
         words=[w for w in tokens if inside(w,rect)]
         text=' '.join(rows_text(words))
         crossed=any(w[0]<l-5 or w[0]+w[2]>r+5 for w in words)
-        if crossed or not text or (not engine and (i>0 or len(text)>18)):
+        existing=[w for w in native if inside(w,rect)]
+        short=' '.join(rows_text(existing))
+        agree=bool(text and re.sub(r'\s','',text)==re.sub(r'\s','',short))
+        if agree:text=short
+        if not agree and (crossed or not text or (not engine and (i>0 or len(text)>18))):
             tile=img.crop((l+4,t+4,r-4,b-4))
             ink=np.asarray(tile.convert('L'))<140
             if ink.sum()>30 and ink.mean()<.48:
@@ -104,8 +108,6 @@ def table_text(cells,tokens,img,ocr,engine,native):
                     if candidate.strip() and (crossed or len(candidate)>=.65*len(text)):text=candidate.strip()
                 except Exception:
                     if not text:text='〔검토〕'
-        existing=[w for w in native if inside(w,rect)]
-        short=' '.join(rows_text(existing))
         if short and len(short)<19 and all(w[0]>=l-2 and w[0]+w[2]<=r+2 for w in existing):
             if len(short)>=len(text)*.72 and (j==0 or i==0 or len(short)==len(text)):text=short
         if n*m>1:merged=True
@@ -195,6 +197,19 @@ def chart(gray,im,cx,cy,r,words,boxes,ocr):
     if len(mapping)!=len(data):return None
     return markdown([['범례','비율']]+[[s,mapping[s]] for _,s in swatches])
 
+def outer_grid(xs,ys,h,v):
+    """Recover a large enclosing table independently of rules inside figures."""
+    left,right=xs[0],xs[-1]
+    top,bottom=ys[0],ys[-1]
+    xx=[x for x in xs if v[top:bottom,max(0,x-4):x+5].max(1).mean()>.9]
+    yy=[y for y in ys if h[max(0,y-4):y+5,left:right].max(0).mean()>.9]
+    if len(xx)<3 or len(yy)<3 or (xx[0],yy[0],xx[-1],yy[-1])!=(left,top,right,bottom):
+        return []
+    if min(np.diff(xx))<32 or min(np.diff(yy))<22:return []
+    return [(i,j,1,1,(l,t,r,b)) for i,(t,b) in enumerate(zip(yy,yy[1:]))
+            for j,(l,r) in enumerate(zip(xx,xx[1:]))]
+
+
 def analyze(source,img,ocr,boxes=None,engine=None,broken=False):
     gray=np.asarray(img.convert('L'))
     grids_found=list(grids(gray))
@@ -214,6 +229,8 @@ def analyze(source,img,ocr,boxes=None,engine=None,broken=False):
     for xs,ys,h,v in grids_found:
         rect=(xs[0],ys[0],xs[-1],ys[-1])
         cells=cells_for(gray,xs,ys,h,v)
+        fallback=len(cells)<4
+        if fallback:cells=outer_grid(xs,ys,h,v)
         if len(cells)<4:continue
         tokens=boxes if boxes is not None else words
         if not engine and not boxes:
@@ -224,6 +241,7 @@ def analyze(source,img,ocr,boxes=None,engine=None,broken=False):
                     tokens.extend(w for w in words if w[1]<ys[1] and inside(w,rect))
             except Exception:pass
         out=table_text(cells,tokens,img,ocr,engine,native)
+        if fallback:out="> 〔검토〕 외곽선 기준 복원 · 내부 그림과 세부 셀은 원본 확인\n\n"+out
         blocks.append((rect,out))
     for x,y,r in circles:
         result=chart(gray,img,x,y,r,words,boxes,ocr)
@@ -258,7 +276,7 @@ def save_image(img,folder,number):
     folder=Path(folder)
     folder.mkdir(exist_ok=True,parents=True)
     target=folder/f'page-{number:04d}.png'
-    img.save(target)
+    img.save(target,compress_level=2)
     return f'\n\n![PDF {number}쪽 원본]({quote(folder.name)}/{target.name})'
 
 def remove_echoes(body):

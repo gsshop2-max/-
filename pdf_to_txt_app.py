@@ -3,6 +3,7 @@ import sys
 import re
 import ctypes
 import threading
+from quality import InterruptedConversion
 from pathlib import Path
 import tempfile
 from collections import Counter
@@ -876,15 +877,16 @@ def save_result(path, text):
             temporary.unlink(missing_ok=True)
 
 
-def formatted_file(path, fmt, options, max_pages=None, progress=None, assets=None):
+def formatted_file(path, fmt, options, max_pages=None, progress=None, assets=None, report_path=None, stop=None):
     options = dict(options)
+    cache_dir = options.pop("cache_dir", None)
     structure = options.pop("structure", True)
     paddle = options.pop("paddle", False)
     full_ocr = options.pop("full_ocr", False)
     recheck = options.pop("ocr_recheck", False)
     if fmt == "md" and Path(path).suffix.lower() == ".pdf":
         from guide_markdown import convert
-        raw, body, stats, total = convert(path, max_pages, progress=progress, recheck=recheck, full_ocr=full_ocr, paddle=paddle, assets=assets, structure=structure)
+        raw, body, stats, total = convert(path, max_pages, progress=progress, recheck=recheck, full_ocr=full_ocr, paddle=paddle, assets=assets, structure=structure, cache_dir=cache_dir, report_path=report_path, stop=stop)
         return raw, f"# {Path(path).stem}\n\n{body}", stats, total
     raw, body, stats, total = process_single_file(path, max_pages=max_pages, **options)
     if fmt == "md":
@@ -895,7 +897,7 @@ def formatted_file(path, fmt, options, max_pages=None, progress=None, assets=Non
 class PdfToTxtApp:
     def __init__(self, root: tk.Tk, initial_paths=None):
         self.root = root
-        self.root.title("PDF → Markdown / TXT 변환기 v7")
+        self.root.title("PDF → Markdown / TXT 변환기 v8")
         self.root.geometry("880x760")
         self.root.minsize(780, 650)
 
@@ -906,6 +908,8 @@ class PdfToTxtApp:
             except Exception:
                 pass
 
+        self.resume = tk.BooleanVar(value=False)
+        self.stop = threading.Event()
         self.structure = tk.BooleanVar(value=True)
         self.ocr_mode = tk.StringVar(value="auto")
         self.format_mode = tk.StringVar(value="Markdown")
@@ -940,7 +944,7 @@ class PdfToTxtApp:
 
         header = ttk.Frame(self.root)
         header.pack(fill="x", padx=12, pady=(10, 2))
-        ttk.Label(header, text="PDF → Markdown / TXT 변환기 v7", font=("맑은 고딕", 14, "bold")).pack(side="left")
+        ttk.Label(header, text="PDF → Markdown / TXT 변환기 v8", font=("맑은 고딕", 14, "bold")).pack(side="left")
         ttk.Label(
             header,
             text="표 복원 · 대학별 책갈피 · 한국어 OCR",
@@ -1074,6 +1078,9 @@ class PdfToTxtApp:
         self.start_btn = ttk.Button(run_frame, text="▶ 변환·정리 시작", command=self.start_conversion)
         self.start_btn.pack(side="left", ipadx=14, ipady=4)
 
+        self.stop_btn = ttk.Button(run_frame, text="중단", state="disabled", command=self.stop.set)
+        self.stop_btn.pack(side="left", padx=4, ipady=4)
+        ttk.Checkbutton(run_frame, text="쪽별 저장·이어하기", variable=self.resume).pack(side="left", padx=4)
         self.open_btn = ttk.Button(run_frame, text="결과 폴더 열기", command=self.open_output_dir)
         self.open_btn.pack(side="left", padx=8, ipadx=8, ipady=4)
 
@@ -1241,6 +1248,8 @@ class PdfToTxtApp:
             messagebox.showwarning("알림", "변환·정리할 PDF 또는 TXT 파일을 먼저 추가해 주세요.")
             return
 
+        self.stop.clear()
+        self.stop_btn.configure(state="normal")
         self.start_btn.configure(state="disabled")
         self.progress["value"] = 0
         self.progress["maximum"] = len(self.input_files)
@@ -1249,13 +1258,14 @@ class PdfToTxtApp:
         threading.Thread(target=self._run_worker, args=args, daemon=True).start()
 
     def options(self):
-        return dict(structure=self.structure.get(), paddle=self.ocr_mode.get()=="paddle", ocr_recheck=self.ocr_mode.get()=="scan", full_ocr=self.ocr_mode.get()=="all", fix_linebreaks=self.opt_linebreaks.get(), fix_spacing=self.opt_spacing.get(),
+        return dict(cache_dir=(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PDFMarkdown" / "cache_v8" if self.resume.get() else None), structure=self.structure.get(), paddle=self.ocr_mode.get()=="paddle", ocr_recheck=self.ocr_mode.get()=="scan", full_ocr=self.ocr_mode.get()=="all", fix_linebreaks=self.opt_linebreaks.get(), fix_spacing=self.opt_spacing.get(),
                     fix_punct=self.opt_punct.get(), remove_page_num=self.opt_pagenum.get(),
                     remove_headers_footers=self.opt_headers_footers.get(),
                     keep_page_markers=self.opt_keep_page_markers.get(),
                     custom_remove_lines=self._get_custom_remove_lines())
 
     def _run_worker(self, files, out_dir, options, formats, merge):
+        stopped = False
         merged = {fmt: [] for fmt in formats}
         failures = 0
         used = {Path(p).resolve() for p in files}
@@ -1266,6 +1276,8 @@ class PdfToTxtApp:
             for i, src in enumerate(files, 1):
                 for fmt in formats:
                     try:
+                        if self.stop.is_set():
+                            raise InterruptedConversion()
                         base = Path(self._build_output_path(src, out_dir)).with_suffix("." + fmt)
                         dest = base
                         n = 1
@@ -1273,11 +1285,23 @@ class PdfToTxtApp:
                             n += 1
                             dest = base.with_name(f"{base.stem}_{n}{base.suffix}")
                         used.add(dest.resolve())
-                        _, body, _, pages = formatted_file(src, fmt, options, progress=self.log, assets=dest.with_name(dest.stem+"_images"))
+                        report = None
+                        if fmt == "md" and Path(src).suffix.lower() == ".pdf":
+                            report = dest.with_name(dest.stem+"_검토.md")
+                            suffix = 1
+                            while report.resolve() in used:
+                                suffix += 1
+                                report = dest.with_name(f"{dest.stem}_검토_{suffix}.md")
+                            used.add(report.resolve())
+                        _, body, _, pages = formatted_file(src, fmt, options, progress=self.log,
+                            assets=dest.with_name(dest.stem+"_images"), report_path=report, stop=self.stop)
+                        if report:self.log(f"[품질 검토] {report.name}")
                         save_result(dest, body)
                         self.log(f"[완료] {dest.name} · {pages}쪽")
                         if merge:
                             merged[fmt].append(body if fmt == "md" else f"{Path(src).name}\n\n{body}")
+                    except InterruptedConversion:
+                        raise
                     except Exception as error:
                         failures += 1
                         self.log(f"[오류] {Path(src).name} ({fmt}): {error}")
@@ -1289,12 +1313,19 @@ class PdfToTxtApp:
                         raise ValueError("통합 저장 경로가 입력 파일과 같습니다. 다른 출력 폴더를 지정하세요.")
                     save_result(dest, "\n\n---\n\n".join(bodies))
                     self.log(f"[통합 저장] {dest.name}")
+        except InterruptedConversion:
+            stopped = True
+            self.log("사용자 요청으로 중단했습니다.")
         except Exception as error:
             failures += 1
             self.log(f"[오류] {error}")
         finally:
+            self.root.after(0, lambda: self.stop_btn.configure(state="disabled"))
             self.root.after(0, lambda: self.start_btn.configure(state="normal"))
             msg = f"오류 {failures}건 · 로그를 확인해 주세요." if failures else "변환 결과를 저장했습니다."
+            if stopped:
+                msg = "중단했습니다."
+                if options.get("cache_dir"):msg += " 같은 파일과 설정으로 시작하면 저장된 쪽을 재사용합니다."
             self.root.after(0, lambda: messagebox.showinfo("변환 결과", msg))
 
 
